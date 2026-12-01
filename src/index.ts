@@ -159,6 +159,7 @@ const DDL_MAIN = `
     vidara_url TEXT NOT NULL DEFAULT '',
     lulustream_url TEXT NOT NULL DEFAULT '',
     vixeo_url TEXT NOT NULL DEFAULT '',
+    audio_url TEXT NOT NULL DEFAULT '',
     is_title_only INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -206,6 +207,7 @@ const ALTER_COLUMNS: Array<[string, string]> = [
   ["media_items", "vidara_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "lulustream_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "vixeo_url TEXT NOT NULL DEFAULT ''"],
+  ["media_items", "audio_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "category TEXT NOT NULL DEFAULT ''"],
   ["watchlist", "media_type TEXT NOT NULL DEFAULT ''"],
   ["watchlist", "tmdb_id INTEGER NOT NULL DEFAULT 0"],
@@ -367,7 +369,7 @@ function kitsuMeta(a: any): any {
   };
 }
 
-const SCHEMA_V = "6"; // DDL badle to number badhao (6 = vixeo_url)
+const SCHEMA_V = "7"; // DDL badle to number badhao (7 = audio_url dual-audio)
 let schemaReady = false;
 let staleCheckAt = 0;
 let staleCached = true;
@@ -2626,6 +2628,9 @@ app.get("/api/stream/:id", async (c) => {
     streams.push({
       name: `The Gate \u00B7 ${HOST_LABEL[host]}`, title: item.title, host,
       url: playUrl, webview,
+      ...(String(item.audio_url || "").trim() && host !== "ufoload"
+        ? { audioUrl: String(item.audio_url).trim() }
+        : {}),
       behaviorHints: { proxyHeaders: { request: headersForHost(c.env, host) } },
     });
   }
@@ -3002,6 +3007,11 @@ app.get("/stream/:type/:id.json", async (c) => {
           name: `The Gate \u00B7 ${HOST_LABEL[host]}`,
           title: item.season != null ? `${item.title} S${item.season}E${item.episode}` : item.title,
           host, url: finalUrl, webview: useWebview,
+          // Dual audio: host video single-audio hoti hai — original se extract kiya
+          // English track alag URL par. App MPV `audio-add` se second track banata hai.
+          ...(String(item.audio_url || "").trim() && host !== "ufoload"
+            ? { audioUrl: String(item.audio_url).trim() }
+            : {}),
           behaviorHints: {
             proxyHeaders: { request: headersForHost(c.env, host) },
             theGateWebview: useWebview,
@@ -4055,6 +4065,80 @@ app.get("/debug/ufolink/:id", async (c) => {
     return c.json({ ok: r.ok, status: r.status, playback: j?.playback || null, keys: j && typeof j === "object" ? Object.keys(j) : [] });
   } catch (e) {
     return c.json({ ok: false, error: String(e).slice(0, 120) }, 200);
+  }
+});
+
+// UFOload remote-import + track-list test:
+//   /debug/ufoimport?url=<direct file url>
+//   /debug/ufotracks/:id
+app.get("/debug/ufoimport", async (c) => {
+  try {
+    const url = c.req.query("url") || "";
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!url || !key) return c.json({ ok: false, error: "url + UFOLOAD key required" }, 400);
+    const tries: any[] = [];
+    for (const body of [{ url }, { url, folder_id: "root" }]) {
+      try {
+        const r = await fetch("https://ufoload.com/api/v1/files/import", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + key, Accept: "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const j: any = await r.json().catch(() => null);
+        tries.push({ body, status: r.status, json: JSON.stringify(j ?? {}).slice(0, 400) });
+        if (r.ok) return c.json({ ok: true, imported: j }, 200);
+      } catch (e: any) { tries.push({ body, error: String(e).slice(0, 120) }); }
+    }
+    return c.json({ ok: false, tries }, 200);
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e).slice(0, 150) }, 500);
+  }
+});
+
+app.get("/debug/ufoimports", async (c) => {
+  try {
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!key) return c.json({ ok: false, error: "no key" }, 400);
+    const r = await fetch("https://ufoload.com/api/v1/files/import", {
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+    });
+    const j: any = await r.json().catch(() => null);
+    return c.json({ ok: r.ok, data: j }, 200);
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e).slice(0, 150) }, 500);
+  }
+});
+
+app.get("/debug/ufolist", async (c) => {
+  try {
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!key) return c.json({ ok: false, error: "no key" }, 400);
+    const limit = Math.min(parseInt(c.req.query("limit") || "5", 10) || 5, 20);
+    const r = await fetch(`https://ufoload.com/api/v1/files?limit=${limit}&offset=0`, {
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+    });
+    const j: any = await r.json().catch(() => null);
+    const files = (j?.data?.files || j?.files || j?.data || []).map((f: any) => ({
+      id: f.id, name: f.name || f.filename, status: f.status, size: f.size,
+    }));
+    return c.json({ ok: r.ok, files }, 200);
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e).slice(0, 120) }, 500);
+  }
+});
+
+app.get("/debug/ufotracks/:id", async (c) => {
+  try {
+    const id = String(c.req.param("id") || "").replace(/[^A-Za-z0-9]/g, "");
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!id || !key) return c.json({ ok: false, error: "bad params" }, 400);
+    const r = await fetch("https://ufoload.com/api/v1/files/" + id + "/tracks", {
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+    });
+    const j: any = await r.json().catch(() => null);
+    return c.json({ ok: r.ok, status: r.status, tracks: j }, 200);
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e).slice(0, 150) }, 500);
   }
 });
 
