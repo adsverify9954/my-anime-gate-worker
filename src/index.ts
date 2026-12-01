@@ -306,7 +306,120 @@ async function extractPageTitle(url: string): Promise<string | null> {
 
 // -------------------------------------------------------- D1 bootstrap
 
+// Perf: schema/sync-stale checks aur external link lookups ek hi D1/HTTP round trip
+// har request par ho rahe the \u2014 ye caches unhe per-isolate cheap banate hain.
+// Kitsu API \u2014 anime catalogs (AniStation-style; public, no key, 30min cache)
+const KITSU_BASE = "https://kitsu.io/api/edge";
+const kitsuCache = new Map<string, { body: any; at: number }>();
+async function kitsuGet(path: string): Promise<any | null> {
+  const hit = kitsuCache.get(path);
+  if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.body;
+  try {
+    const r = await fetch(KITSU_BASE + path, { headers: { Accept: "application/vnd.api+json" } });
+    if (!r.ok) { console.error("kitsu http", r.status); return null; }
+    const j: any = await r.json();
+    if (!j?.data) return null;
+    kitsuCache.set(path, { body: j, at: Date.now() });
+    return j;
+  } catch (e) {
+    console.error("kitsu fetch", String(e).slice(0, 120));
+    return null;
+  }
+}
+const tmdbSearchCache = new Map<string, number | null>();
+async function tmdbSearchTvId(env: Env, name: string): Promise<number | null> {
+  const key = name.toLowerCase().trim();
+  if (tmdbSearchCache.has(key)) return tmdbSearchCache.get(key) ?? null;
+  const apiKey = env.TMDB_API_KEY;
+  if (!apiKey || !key) return null;
+  try {
+    const r = await fetchJson(`https://api.themoviedb.org/3/search/tv?api_key=${apiKey}&query=${encodeURIComponent(name)}&page=1`);
+    const res: any[] = r.json?.results ?? [];
+    const id = res.length ? Number(res[0].id) : null;
+    tmdbSearchCache.set(key, id);
+    try {
+      await env.DB.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind("tvsrch:" + key, JSON.stringify({ id, at: Date.now() })).run();
+    } catch {}
+    return id;
+  } catch {
+    return null;
+  }
+}
+
+function kitsuMeta(a: any): any {
+  const at = a.attributes || {};
+  return {
+    id: `kitsu:${a.id}`, type: "series",
+    name: at.canonicalTitle || at.titles?.en || at.titles?.en_jp || `Anime ${a.id}`,
+    poster: at.posterImage?.large || at.posterImage?.original || at.posterImage?.tiny || null,
+    background: at.coverImage?.original || at.posterImage?.original || null,
+    description: String(at.synopsis || "").slice(0, 600),
+    releaseInfo: String(at.startDate || "").slice(0, 4) || undefined,
+  };
+}
+
+const SCHEMA_V = "5"; // DDL badle to number badhao
+let schemaReady = false;
+let staleCheckAt = 0;
+let staleCached = true;
+const linkMemCache = new Map<string, { u: string | null; at: number }>();
+const catalogMemCache = new Map<string, { body: any; at: number }>();
+
+/** External direct-link lookups (vidara/ufoload/...) ko memory + D1 me cache karo. */
+async function cachedLink(env: Env, key: string, ttlMs: number, fn: () => Promise<string | null>): Promise<string | null> {
+  const now = Date.now();
+  const mem = linkMemCache.get(key);
+  if (mem && now - mem.at < ttlMs) return mem.u;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM sync_state WHERE key=?").bind("lnk:" + key).first<any>();
+    if (row?.value) {
+      const j = JSON.parse(String(row.value));
+      if (j && typeof j.at === "number" && now - j.at < ttlMs) {
+        linkMemCache.set(key, { u: j.u ?? null, at: j.at });
+        return j.u ?? null;
+      }
+    }
+  } catch {}
+  const u = await fn().catch(() => null);
+  linkMemCache.set(key, { u, at: now });
+  try {
+    await env.DB.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind("lnk:" + key, JSON.stringify({ u, at: now })).run();
+  } catch {}
+  return u;
+}
+
+/** Streamtape API se direct CDN mp4 (native playback). 3-4h valid, kisi bhi IP se chalega. */
+async function streamtapeDirect(env: Env, code: string): Promise<string | null> {
+  const login = env.STREAMTAPE_USER;
+  const pass = env.STREAMTAPE_KEY;
+  if (!login || !pass || !code) return null;
+  try {
+    const t = await fetchJson(`https://api.streamtape.com/file/dlticket?file=${encodeURIComponent(code)}&login=${encodeURIComponent(login)}&key=${encodeURIComponent(pass)}`);
+    if (Number(t.json?.status) !== 200) return null;
+    const ticket = String(t.json?.result?.ticket || "");
+    const wait = Number(t.json?.result?.wait_time) || 5;
+    await new Promise((r) => setTimeout(r, Math.min(12, Math.max(4, wait)) * 1000));
+    if (!ticket) return null;
+    const d = await fetchJson(`https://api.streamtape.com/file/dl?file=${encodeURIComponent(code)}&ticket=${encodeURIComponent(ticket)}`);
+    if (Number(d.json?.status) !== 200) return null;
+    return String(d.json?.result?.url || "") || null;
+  } catch {
+    return null;
+  }
+}
+
 async function ensureSchema(db: D1Database): Promise<string[]> {
+  if (schemaReady) return []; // per-isolate: ek baar chalao, phir skip (har request par ~15 D1 calls lagti thi)
+  // Isolate churn hota hai — D1 schema flag (1 indexed read) se DDL storm dobara na chale.
+  try {
+    const flag = await db.prepare("SELECT value FROM sync_state WHERE key='schema_v'").first<any>();
+    if (String(flag?.value || "") === SCHEMA_V) {
+      schemaReady = true;
+      return [];
+    }
+  } catch {}
   const errors: string[] = [];
   const single = async (label: string, sql: string) => {
     try {
@@ -319,9 +432,20 @@ async function ensureSchema(db: D1Database): Promise<string[]> {
   await single("create host_uploads", DDL_UPLOADS);
   await single("create sync_state", DDL_SYNC);
   await single("create watchlist", DDL_WATCHLIST);
+  // Query indexes — bina inke catalog/meta/stream full table scan karte the (3-4s).
+  await single("index media tmdb", "CREATE INDEX IF NOT EXISTS idx_media_tmdb ON media_items (tmdb_id, type)");
+  await single("index media catalog", "CREATE INDEX IF NOT EXISTS idx_media_catalog ON media_items (type, is_active, updated_at)");
   // Guard ALTERs so the dashboard-created simple table upgrades in place.
   for (const [table, column] of ALTER_COLUMNS) {
     await single(`alter ${table} + ${column.split(" ")[0]}`, `ALTER TABLE ${table} ADD COLUMN ${column}`);
+  }
+  // "already exists / duplicate" errors ka matlab schema sahi hai \u2014 ready mark karo.
+  if (errors.every((e) => /already exists|duplicate/i.test(e))) {
+    schemaReady = true;
+    try {
+      await db.prepare("INSERT INTO sync_state (key,value) VALUES ('schema_v',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(SCHEMA_V).run();
+    } catch {}
   }
   return errors;
 }
@@ -335,6 +459,9 @@ function parseFilename(fileName: string) {
     .replace(/\[[^\]]*\]/g, " ")
     .replace(/_[^_]*_(?=\s|$)/g, " ")
     .replace(/\b(480p|720p|1080p|2160p|4k|WEB-?DL|WEB-?Rip|WEB|BluRay|BDRip|BRRip|HDRip|CAM|TS|REMUX|DVD|x26[45]|HEVC|H\.?26[45]|AVC|AAC\s?2\s?0|Multi\s?Audio|ESub|ESubs|Subbed|Dubbed|Dual|Multi|HDR10\+?|10bit|AnimeDubHindi|Anime\s?Dub\s?Hindi|HindiDub|PROPER|REPACK|AMZN|NF|DNP|UNCUT|CBFC|ORG|HDTC|HDTV|PDTV|HC-?ESubs?|JioHotstar)\b/gi, " ")
+    // Uploader/OTT watermark labels (VegaMoviez TV, ZEE5, Audio Hin-Eng...) — YouTube-style junk.
+    .replace(/\b(?:Vega?Movies?|VeGamovies|VegaMoviez|ZEE5|Zee5|JioCinema|JioHotstar|Hotstar|SonyLIV|MXPlayer|ALTBalaji|Voot)\b\s*(?:TV|Tw|TW)?/gi, " ")
+    .replace(/\bAudio\s*Hin\s*[-_]?\s*Eng\b|\bHin\s*[-_]?\s*Eng\b|\bHin\s*[-_]?\s*Tam\b/gi, " ")
     .replace(/\b(Hindi|Tamil|Telugu|English|Malayalam|Kannada|Bengali|Polish|Spanish|French|Russian|Arabic|Korean|Japanese|Chinese|Portuguese|Italian|German|Turkish|Indonesian|Thai|Vietnamese)(?:[-\s]+(?:Hindi|Tamil|Telugu|English|Malayalam|Kannada|Bengali|Polish|Spanish|French|Russian|Arabic|Korean|Japanese|Chinese|Portuguese|Italian|German|Turkish|Indonesian|Thai|Vietnamese))*[-\s]?/gi, " ")
     .replace(/[._]+/g, " ")
     .replace(/\s+/g, " ")
@@ -344,7 +471,9 @@ function parseFilename(fileName: string) {
   if (ym) out.year = parseInt(ym[1] || ym[2], 10);
   const tmdbMatch = clean.match(/tmdb[_\s]?(\d+)/);
   if (tmdbMatch) {
-    out.tmdbId = parseInt(tmdbMatch[1], 10);
+    const tid = parseInt(tmdbMatch[1], 10);
+    // TMDB ids 8-digit se chhote hote hain — 10-digit junk (timestamps) reject.
+    out.tmdbId = Number.isFinite(tid) && tid > 0 && tid <= 10_000_000 ? tid : null;
     // BUG-FIX: SxxEyy id ke TURANT baad hona zaroori nahi — hamare host file
     // names "tmdb_<id>_<Show Title>_SxxEyy.mp4" form me hote hain. Pehle regex
     // sirf "tmdb_<id>_SxxEyy" par season/episode pakadta tha, isliye title wale
@@ -2113,7 +2242,8 @@ async function runSync(env: Env): Promise<number> {
 // sync stale hai, to yahin background me runSync chala dete hain.
 let syncInFlight: Promise<number> | null = null;
 let syncStartedAt = 0;
-function triggerSync(env: Env): Promise<number> {
+let lastRunStartedAt = 0;
+function triggerSync(env: Env, force = false): Promise<number> {
   const now = Date.now();
   // STUCK-RUN GUARD: agar pichla run 4+ min se "in flight" hai (dead-host 15s
   // timeouts se listing crawl hoti hai) to use abandon karke naya run start karo —
@@ -2121,6 +2251,8 @@ function triggerSync(env: Env): Promise<number> {
   // naye uploads kabhi ingest nahi hote.
   if (syncInFlight && now - syncStartedAt > 240000) syncInFlight = null;
   if (!syncInFlight) {
+    if (!force && now - lastRunStartedAt < 10 * 60 * 1000) return Promise.resolve(0);
+    lastRunStartedAt = now;
     syncStartedAt = now;
     syncInFlight = runSync(env)
       .catch(async (e) => {
@@ -2139,15 +2271,19 @@ function triggerSync(env: Env): Promise<number> {
   return syncInFlight;
 }
 
-const SYNC_STALE_MS = 5 * 60 * 1000;
+const SYNC_STALE_MS = 25 * 60 * 1000;
 async function isSyncStale(env: Env): Promise<boolean> {
+  const now = Date.now();
+  if (now - staleCheckAt < 60_000) return staleCached; // 60s me ek hi D1 read
+  staleCheckAt = now;
   try {
     const row = await env.DB.prepare("SELECT value FROM sync_state WHERE key='lastSyncAt'").first<any>();
     const t = Date.parse(String(row?.value || ""));
-    return !Number.isFinite(t) || Date.now() - t > SYNC_STALE_MS;
+    staleCached = !Number.isFinite(t) || now - t > SYNC_STALE_MS;
   } catch {
-    return true;
+    staleCached = true;
   }
+  return staleCached;
 }
 
 // ---------------------------------------------------------------- app routes
@@ -2294,26 +2430,72 @@ app.get("/manifest.json", (c) => {
     resources: ["catalog", "meta", "stream"],
     types: ["movie", "series"],
     catalogs: [
-      { type: "movie", id: "movies", name: "The Gate Movies", extraSupported: ["search"] },
-      { type: "series", id: "series", name: "The Gate Series", extraSupported: ["search"] },
-      { type: "series", id: "anime", name: "The Gate Anime", extraSupported: ["search"] },
-      { type: "series", id: "tv", name: "The Gate TV", extraSupported: ["search"] },
+      { type: "movie", id: "movies", name: "The Gate Movies", extra: [{ name: "search" }] },
+      { type: "series", id: "series", name: "The Gate Series", extra: [{ name: "search" }] },
+      { type: "series", id: "anime", name: "The Gate Anime", extra: [{ name: "search" }] },
+      { type: "series", id: "tv", name: "The Gate TV", extra: [{ name: "search" }] },
     ],
     behaviorHints: { adult: false, p2p: false },
   });
 });
 
-app.get("/catalog/:type/:id.json", async (c) => {
+const catalogHandler = async (c: any) => {
   // catalog: stale sync BACKGROUND me chala kar turant fresh list serve karo.
   // (Sync ka wait karne se app ka 5s meta timeout miss ho jata tha.)
   if (await isSyncStale(c.env)) {
     c.executionCtx.waitUntil(triggerSync(c.env));
   }
   await ensureSchema(c.env.DB);
-  const type = c.req.param("type") as MediaType;
-  // NOTE: Hono `:id.json` param ka naam "id.json" hota hai — path se parse karo.
-  const id = c.req.path.match(/\/catalog\/(?:movie|series)\/([A-Za-z0-9_-]+)\.json$/)?.[1] ?? "series";
-  const q = c.req.query("q");
+  // Path: /catalog/{type}/{id}.json YA /catalog/{type}/{id}/{extra}.json (Stremio standard)
+  const pathTail = c.req.path.slice(c.req.path.indexOf("/catalog/") + "/catalog/".length);
+  const segs = pathTail.split("/").map((s: string) => s.replace(/\.json$/, ""));
+  const type = (segs[0] ?? "movie") as MediaType;
+  const id = segs[1] || "series";
+  // Stremio extra segment: "search=Jason%20Bourne&skip=0"
+  let extraQ: string | null = null;
+  if (segs.length > 2 && segs[2]) {
+    try {
+      const usp = new URLSearchParams(segs[2]);
+      extraQ = usp.get("search");
+    } catch {}
+    if (!extraQ) {
+      // kabhi-kabhi raw "search=..." decodeURIComponent ke bina aata hai
+      const m = segs[2].match(/(?:^|&)(?:search|q)=([^&]+)/);
+      if (m) { try { extraQ = decodeURIComponent(m[1]); } catch { extraQ = m[1]; } }
+    }
+  }
+  const q = c.req.query("q") ?? extraQ ?? undefined;
+  const ckey = `cat:${type}:${id}:${q || ""}`;
+  const cachedCat = catalogMemCache.get(ckey);
+  if (cachedCat && Date.now() - cachedCat.at < 60_000) {
+    return c.json({ metas: cachedCat.body }); // 60s cache \u2014 home har baar 4s D1+build me nahi atka
+  }
+  // D1-backed catalog cache: module-cache miss par 500-row scan ki jagah 1-row read.
+  try {
+    const cc = await c.env.DB.prepare("SELECT value FROM sync_state WHERE key=?").bind("catcache:" + ckey).first<any>();
+    if (cc?.value) {
+      const j = JSON.parse(String(cc.value));
+      if (j && Array.isArray(j.metas) && typeof j.at === "number" && Date.now() - j.at < 5 * 60 * 1000 && j.metas.length) {
+        catalogMemCache.set(ckey, { body: j.metas, at: j.at });
+        return c.json({ metas: j.metas });
+      }
+    }
+  } catch {}
+  // Kitsu anime catalogs (AniStation-style): trending / popular / airing / search
+  if (id === "kitsu_trending" || id === "kitsu_popular" || id === "kitsu_airing") {
+    const akey = `kitsu:${id}:${q || ""}`;
+    const hit = catalogMemCache.get(akey);
+    if (hit && Date.now() - hit.at < 30 * 60 * 1000) return c.json({ metas: hit.body });
+    let data: any = null;
+    if (q && q.trim()) data = await kitsuGet(`/anime?filter[text]=${encodeURIComponent(q.trim())}&page[limit]=50`);
+    else if (id === "kitsu_popular") data = await kitsuGet(`/anime?sort=-userCount&page[limit]=50`);
+    else if (id === "kitsu_airing") data = await kitsuGet(`/anime?filter[status]=current&sort=-userCount&page[limit]=50`);
+    else data = await kitsuGet(`/trending/anime?limit=50`);
+    const rows = data?.data ?? [];
+    const metas = rows.map(kitsuMeta);
+    if (metas.length) catalogMemCache.set(akey, { body: metas, at: Date.now() });
+    return c.json({ metas });
+  }
   let sql = "SELECT * FROM media_items WHERE is_active=1 AND type=?";
   const params: unknown[] = [type];
   // Catalog id = category filter: "anime" / "tv" (movie type apne aap movie hai)
@@ -2326,25 +2508,35 @@ app.get("/catalog/:type/:id.json", async (c) => {
   const { results } = await c.env.DB.prepare(sql).bind(...params).all<any>();
   // One card per title: episode rows share the same tmdb_id, so dedupe.
   const seen = new Set<string>();
-  return c.json({
-    metas: results.filter((item: any) => {
-      const key = `${item.tmdb_id}:${item.type}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    }).map((item: any) => {
-      const cat = item.category || (item.type === "movie" ? "movie" : "tv");
-      const label = cat === "anime" ? "Anime" : cat === "movie" ? "Movie" : "Series";
-      return {
-        id: `tmdb:${item.tmdb_id}`, type: item.type, name: item.title,
-        poster: item.poster, posterShape: "poster", background: item.backdrop,
-        description: item.overview || item.title,
-        releaseInfo: label,
-        category: cat,
-      };
-    }),
+  const metas = results.filter((item: any) => {
+    const key = `${item.tmdb_id}:${item.type}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map((item: any) => {
+    const cat = item.category || (item.type === "movie" ? "movie" : "tv");
+    const label = cat === "anime" ? "Anime" : cat === "movie" ? "Movie" : "Series";
+    return {
+      id: `tmdb:${item.tmdb_id}`, type: item.type, name: item.title,
+      poster: item.poster, posterShape: "poster", background: item.backdrop,
+      description: item.overview || item.title,
+      releaseInfo: label,
+      category: cat,
+    };
   });
-});
+  catalogMemCache.set(ckey, { body: metas, at: Date.now() });
+  if (!q) {
+    try {
+      await c.env.DB.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind("catcache:" + ckey, JSON.stringify({ metas, at: Date.now() })).run();
+    } catch {}
+  }
+  return c.json({ metas });
+};
+
+app.get("/catalog/:type/:id.json", catalogHandler);
+// Stremio standard search URL: /catalog/movie/movies/search=Jason.json
+app.get("/catalog/:type/:id/:extra.json", catalogHandler);
 
 app.get("/meta/:type/:id.json", async (c) => {
   try {
@@ -2356,6 +2548,27 @@ app.get("/meta/:type/:id.json", async (c) => {
     }
     // NOTE: Hono names a param with a suffix (":id.json") literally "id.json",
     // so c.req.param("id") is undefined. Parse the id from the raw path.
+    // Kitsu anime detail (kitsu:<id>.json) \u2014 AniStation-style catalogs.
+    let kitsuMetaPath: RegExpMatchArray | null = null;
+    try { kitsuMetaPath = decodeURIComponent(c.req.path).match(/^\/meta\/series\/kitsu:(\d+)\.json$/); } catch {}
+    if (kitsuMetaPath) {
+      const kid = parseInt(kitsuMetaPath[1], 10);
+      const j = await kitsuGet(`/anime/${kid}`);
+      const at = j?.data?.attributes || {};
+      if (!at.canonicalTitle && !at.titles) return c.json({ meta: null });
+      const name = at.canonicalTitle || at.titles?.en || at.titles?.en_jp || `Anime ${kid}`;
+      const eps = Math.min(Math.max(at.episodeCount || 12, 1), 200);
+      const videos = [];
+      for (let n = 1; n <= eps; n++) videos.push({ id: `kitsu:${kid}:S1E${n}`, title: `${name} E${n}`, season: 1, episode: n });
+      return c.json({ meta: {
+        id: `kitsu:${kid}`, type: "series", name,
+        poster: at.posterImage?.large || at.posterImage?.original || null,
+        background: at.coverImage?.original || null,
+        description: String(at.synopsis || "").slice(0, 800),
+        genres: [],
+        videos,
+      } });
+    }
     const pm = c.req.path.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
     const m = pm ? decodeURIComponent(pm[2] ?? "").match(/^(?:tmdb:)?(\d+)$/) : null;
     if (!pm || !m) return c.json({ meta: null });
@@ -2397,15 +2610,37 @@ app.get("/stream/:type/:id.json", async (c) => {
     // Episode ids come in three shapes:
     //   324502:S01E07 | tmdb:324502:S1E7  (Stremio / addon style)
     //   tmdb:324502:1:7                  (app internal style)
-    const m = raw.match(/^(?:tmdb:)?(\d+)(?::(?:[Ss](\d+)[Ee](\d+)|(\d+):(\d+)))?$/);
+    const kitsuMatch = raw.match(/^kitsu:(\d+)(?::(?:[Ss](\d+)[Ee](\d+)|(\d+):(\d+)))?$/);
+    const m = kitsuMatch ?? raw.match(/^(?:tmdb:)?(\d+)(?::(?:[Ss](\d+)[Ee](\d+)|(\d+):(\d+)))?$/);
     if (!pm || !m) return c.json({ streams: [] });
     const type = pm[1] as MediaType;
     const tmdbId = parseInt(m[1], 10);
     const season = m[2] != null ? parseInt(m[2], 10) : m[4] != null ? parseInt(m[4], 10) : null;
     const episode = m[3] != null ? parseInt(m[3], 10) : m[5] != null ? parseInt(m[5], 10) : null;
 
-    const { results: rows } = await c.env.DB.prepare("SELECT * FROM media_items WHERE tmdb_id=? AND type=? ORDER BY season, episode")
-      .bind(tmdbId, type).all<any>();
+    // Kitsu id (kitsu:<kid>:S1E<n>) \u2014 Kitsu title se D1 uploads match karo.
+    let rows: any[];
+    if (kitsuMatch) {
+      const kid = parseInt(kitsuMatch[1], 10);
+      const j = await kitsuGet(`/anime/${kid}`);
+      const at = j?.data?.attributes || {};
+      // Title candidates -> TMDB TV search -> D1 rows (existing uploads pipeline)
+      const en = String(at.titles?.en || "").trim();
+      const canon = String(at.canonicalTitle || "").trim();
+      const jp = String(at.titles?.en_jp || "").trim();
+      let rowsArr: any[] = [];
+      for (const cand of [en, canon, jp].filter((x) => x.length > 2)) {
+        const tid = await tmdbSearchTvId(c.env, cand);
+        if (!tid) continue;
+        const q = await c.env.DB.prepare("SELECT * FROM media_items WHERE tmdb_id=? AND type=? ORDER BY season, episode")
+          .bind(tid, "series").all<any>();
+        if ((q.results || []).length) { rowsArr = q.results; break; }
+      }
+      rows = rowsArr;
+    } else {
+      rows = (await c.env.DB.prepare("SELECT * FROM media_items WHERE tmdb_id=? AND type=? ORDER BY season, episode")
+        .bind(tmdbId, type).all<any>()).results;
+    }
 
     // Filter requested episode rows in JS (robust against null binding quirks).
     let matches = season != null && episode != null
@@ -2417,7 +2652,8 @@ app.get("/stream/:type/:id.json", async (c) => {
     }
 
     const streams: any[] = [];
-    for (const item of matches) {
+    const buildRow = async (item: any): Promise<any[]> => {
+      const rowStreams: any[] = [];
       for (const host of Object.keys(HOST_FIELD)) {
         if (HIDDEN_HOSTS.has(host)) continue; // native playback impossible \u2014 hidden per owner decision
         const url = item[HOST_FIELD[host]];
@@ -2434,12 +2670,12 @@ app.get("/stream/:type/:id.json", async (c) => {
           useWebview = true;
         }
         if (host === "streamtape") {
-          // Stored direct mp4 (a-delivery*.mxcontent.net/v2/<ref>.mp4) expire hota hai \u2014
-          // ref recover karke mxdrop embed banao; app device-side resolve karti hai.
-          // Embed URL milne par bhi app device-side resolve karti hai \u2014 Cloudflare edge
-          // IPs streamtape/mxdrop dono ke liye 403/blocked hain (verified 2026-11-10).
-          const mxRef = url.match(/\/v2\/([A-Za-z0-9]+)\.mp4/i)?.[1];
-          finalUrl = mxRef ? ("https://mxdrop.click/e/" + mxRef) : url;
+          // Streamtape dl-links IP-bound hote hain (worker ticket = CF IP → device 403).
+          // Mirror embed de do (mxdrop = streamtape family) — app device IP se resolve karta hai.
+          const stCode = url.match(/streamtape\.com\/v\/([A-Za-z0-9]+)/i)?.[1]
+            ?? url.match(/streamtape\.com\/e\/([A-Za-z0-9]+)/i)?.[1]
+            ?? url.match(/\/v2\/([A-Za-z0-9]+)\.mp4/i)?.[1];
+          if (stCode) finalUrl = "https://streamtape.com/e/" + stCode;
           useWebview = true;
         }
         if (host === "mixdrop") {
@@ -2451,7 +2687,8 @@ app.get("/stream/:type/:id.json", async (c) => {
         }
         if (host === "vidara") {
           // Ads-free: /api/stream se fresh HLS master.m3u8 → native player.
-          const direct = await extractVidara(url).catch(() => null);
+          // (6h cache \u2014 har request par external call stream ko 2-4s kar deta tha)
+          const direct = await cachedLink(c.env, "vidara:" + url, 6 * 60 * 60 * 1000, () => extractVidara(url));
           if (direct) { finalUrl = direct; useWebview = false; }
           else { finalUrl = url; useWebview = true; }
         }
@@ -2488,11 +2725,10 @@ app.get("/stream/:type/:id.json", async (c) => {
           if (ufId) {
             const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
             if (key) {
-              try {
-                // /links endpoint POST hai \u2014 direct fetch (fetchJson GET-only hai).
+              // 2h cache \u2014 /links POST har request par na chale (perf)
+              const playback = await cachedLink(c.env, "ufo:" + ufId, 2 * 60 * 60 * 1000, async () => {
                 const ctrl = new AbortController();
                 const timer = setTimeout(() => ctrl.abort(), 15000);
-                let playback: string | undefined;
                 try {
                   const links = await fetch("https://ufoload.com/api/v1/files/" + ufId + "/links", {
                     method: "POST",
@@ -2501,19 +2737,20 @@ app.get("/stream/:type/:id.json", async (c) => {
                   });
                   if (links.ok) {
                     const j: any = await links.json().catch(() => null);
-                    playback = typeof j?.playback === "string" ? j.playback : undefined;
+                    return typeof j?.playback === "string" && /^https?:\/\//.test(j.playback) ? j.playback : null;
                   }
+                  return null;
                 } finally {
                   clearTimeout(timer);
                 }
-                if (playback && /^https?:\/\//.test(playback)) {
-                  finalUrl = playback;
-                  useWebview = false;
-                } else {
-                  // file delete/expired — ye stream return hi mat karo
-                  continue;
-                }
-              } catch { continue; }
+              });
+              if (playback && /^https?:\/\//.test(playback)) {
+                finalUrl = playback;
+                useWebview = false;
+              } else {
+                // file delete/expired \u2014 ye host skip karo
+                continue;
+              }
             }
           }
           if (useWebview) {
@@ -2541,7 +2778,7 @@ app.get("/stream/:type/:id.json", async (c) => {
           }
           useWebview = true;
         }
-        streams.push({
+        rowStreams.push({
           name: `The Gate \u00B7 ${HOST_LABEL[host]}`,
           title: item.season != null ? `${item.title} S${item.season}E${item.episode}` : item.title,
           host, url: finalUrl, webview: useWebview,
@@ -2551,6 +2788,13 @@ app.get("/stream/:type/:id.json", async (c) => {
           },
         });
       }
+      return rowStreams;
+    };
+    // Rows parallel (bare series id par 12 tak episodes) + per-link caches \u2014
+    // pehle ye serial loop 12s+ le raha tha.
+    const rowResults = await Promise.all(matches.slice(0, 12).map((item: any) => buildRow(item).catch(() => [])));
+    for (const rs of rowResults) {
+      if (rs && rs.length) streams.push(...rs);
     }
     // Auto-select/sort: native-direct streams (webview:false) PEHLE, embed/WebView last —
     // taaki player pehla stream choose kare to bypass buffering (embed HTML play nahi ho sakta).
@@ -3492,6 +3736,144 @@ app.get("/proxy", async (c) => {
 // --------------------------------------------------- TMDB-friendly file rename
 // GET /debug/names?host=streamtape|ufoload|all&apply=1&limit=20
 // Default dry-run. apply=1 → host API se file ka naam tmdb_<ID>_<title>.mp4 karta hai.
+app.get("/debug/fixtitle", async (c) => {
+  // Placeholder titles ("untitled video", "video", ...) ko TMDB ke sahi title se replace karo.
+  // ?id=<tmdb id> sirf ek row; bina id ke saare placeholder rows.
+  try {
+    await ensureSchema(c.env.DB);
+    const key = c.env.TMDB_API_KEY;
+    if (!key) return c.json({ ok: false, error: "no TMDB_API_KEY" }, 500);
+    const only = c.req.query("id");
+    const { results: rows } = only
+      ? await c.env.DB.prepare("SELECT id, tmdb_id, type, title FROM media_items WHERE tmdb_id=?")
+          .bind(parseInt(only, 10)).all<any>()
+      : await c.env.DB.prepare(
+          "SELECT id, tmdb_id, type, title FROM media_items WHERE is_title_only=0 AND ("
+          + "lower(title) IN ('untitled video','untitled','video','movie','series','download','vidara','streamtape')"
+          + " OR title LIKE 'video %' OR title LIKE 'untitled %')"
+        ).all<any>();
+    let fixed = 0;
+    const fixes: any[] = [];
+    for (const r of rows) {
+      if (!r.tmdb_id) continue;
+      try {
+        const d = await fetchJsonRetry(`https://api.themoviedb.org/3/${r.type}/${r.tmdb_id}?api_key=${key}&language=en-US`);
+        if (!d.ok) {
+          fixes.push({ id: r.id, error: `tmdb ${d.status ?? "?"}` });
+          continue;
+        }
+        const t = String(d.json?.title || d.json?.name || "").trim();
+        if (!t) {
+          fixes.push({ id: r.id, error: "empty title" });
+          continue;
+        }
+        if (t.toLowerCase() !== String(r.title).toLowerCase()) {
+          await c.env.DB.prepare("UPDATE media_items SET title=?, updated_at=datetime('now') WHERE id=?")
+            .bind(t, r.id).run();
+          fixes.push({ id: r.id, from: r.title, to: t });
+          fixed++;
+        } else {
+          fixes.push({ id: r.id, same: true });
+        }
+      } catch (err) {
+        fixes.push({ id: r.id, error: String(err).slice(0, 120) });
+      }
+    }
+    return c.json({ ok: true, checked: rows.length, fixed, fixes });
+  } catch (e) {
+    return c.json({ ok: false, error: String(e) }, 500);
+  }
+});
+
+app.get("/debug/ufoinfo/:id", async (c) => {
+  // UFOload file metadata (uploaded name/title/size) — video identity verify.
+  try {
+    const id = String(c.req.param("id") || "").replace(/[^A-Za-z0-9]/g, "");
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!id || !key) return c.json({ ok: false, error: "bad params" }, 400);
+    const r = await fetch("https://ufoload.com/api/v1/files/" + id, {
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+    });
+    const j: any = await r.json().catch(() => null);
+    const d = j?.data || j?.result || j;
+    return c.json({
+      ok: r.ok,
+      id,
+      name: String(d?.name || d?.title || d?.filename || ""),
+      size: Number(d?.size || 0),
+      status: String(d?.status || ""),
+      keys: d && typeof d === "object" ? Object.keys(d).slice(0, 20) : [],
+      raw: JSON.stringify(j ?? {}).slice(0, 400),
+    });
+  } catch (e) {
+    return c.json({ ok: false, error: String(e).slice(0, 120) }, 200);
+  }
+});
+
+app.get("/debug/ufolink/:id", async (c) => {
+  // UFOload playback link (dual-audio source verify). POST /links server-side.
+  try {
+    const id = String(c.req.param("id") || "").replace(/[^A-Za-z0-9]/g, "");
+    const key = c.env.UFOLOAD_API_KEY || c.env.UFOLOAD_KEY;
+    if (!id || !key) return c.json({ ok: false, error: "bad params" }, 400);
+    const r = await fetch("https://ufoload.com/api/v1/files/" + id + "/links", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+    });
+    const j: any = await r.json().catch(() => null);
+    return c.json({ ok: r.ok, status: r.status, playback: j?.playback || null, keys: j && typeof j === "object" ? Object.keys(j) : [] });
+  } catch (e) {
+    return c.json({ ok: false, error: String(e).slice(0, 120) }, 200);
+  }
+});
+
+app.get("/debug/tmdbsearch", async (c) => {
+  // Name-fix ke liye TMDB search: /debug/tmdbsearch?type=movie&q=Jason+Bourne
+  try {
+    const q = String(c.req.query("q") || "").trim();
+    const typ = String(c.req.query("type") || "movie");
+    if (!q || !["movie", "tv"].includes(typ)) return c.json({ error: "bad params" }, 400);
+    const key = c.env.TMDB_API_KEY;
+    if (!key) return c.json({ error: "no key" }, 500);
+    const r = await fetchJson(`https://api.themoviedb.org/3/search/${typ}?api_key=${key}&query=${encodeURIComponent(q)}&language=en-US&page=1`);
+    const res: any[] = (r.json?.results ?? []).slice(0, 3).map((m: any) => ({
+      id: m.id,
+      title: m.title || m.name || "",
+      original: m.original_title || m.original_name || "",
+      year: String(m.release_date || m.first_air_date || "").slice(0, 4),
+      popularity: m.popularity ?? 0,
+    }));
+    return c.json({ ok: true, results: res });
+  } catch (e) {
+    return c.json({ ok: false, error: String(e).slice(0, 120) }, 200);
+  }
+});
+
+app.get("/debug/tmdb/:type/:id", async (c) => {
+  // Name audit ke liye TMDB canonical title (D1 title mismatch compare).
+  try {
+    const t = c.req.param("type");
+    const id = parseInt(c.req.param("id"), 10);
+    if (!["movie", "tv"].includes(t) || !id) return c.json({ error: "bad params" }, 400);
+    const key = c.env.TMDB_API_KEY;
+    if (!key) return c.json({ error: "no key" }, 500);
+    const r = await fetchJson(`https://api.themoviedb.org/3/${t}/${id}?api_key=${key}&language=en-US`);
+    if (!r.ok) return c.json({ ok: false }, 200);
+    return c.json({
+      ok: true,
+      id,
+      title: String(r.json?.title || r.json?.name || ""),
+      original: String(r.json?.original_title || r.json?.original_name || ""),
+      year: String((r.json?.release_date || r.json?.first_air_date || "")).slice(0, 4),
+      poster: r.json?.poster_path ? ("https://image.tmdb.org/t/p/w500" + String(r.json.poster_path)) : "",
+      backdrop: r.json?.backdrop_path ? ("https://image.tmdb.org/t/p/w1280" + String(r.json.backdrop_path)) : "",
+      overview: String(r.json?.overview || "").slice(0, 600),
+    });
+  } catch (e) {
+    return c.json({ ok: false, error: String(e).slice(0, 120) }, 200);
+  }
+});
+
 app.get("/debug/names", async (c) => {
   const host = (c.req.query("host") || "all").toLowerCase();
   const apply = c.req.query("apply") === "1";
@@ -4102,7 +4484,7 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
   let rows: any[] = [];
   try {
     const { results } = await db.prepare(
-      "SELECT id, streamtape_url, mixdrop_url, ufoload_url, vidara_url FROM media_items WHERE is_active=1 ORDER BY id LIMIT ? OFFSET ?",
+      "SELECT id, streamtape_url, mixdrop_url, ufoload_url, vidara_url, lulustream_url, byse_url FROM media_items WHERE is_active=1 ORDER BY id LIMIT ? OFFSET ?",
     ).bind(limit, cur).all<any>();
     rows = results || [];
   } catch { /* ignore */ }
@@ -4110,7 +4492,7 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
     cur = 0;
     try {
       const { results } = await db.prepare(
-        "SELECT id, streamtape_url, mixdrop_url, ufoload_url, vidara_url FROM media_items WHERE is_active=1 ORDER BY id LIMIT ? OFFSET 0",
+        "SELECT id, streamtape_url, mixdrop_url, ufoload_url, vidara_url, lulustream_url, byse_url FROM media_items WHERE is_active=1 ORDER BY id LIMIT ? OFFSET 0",
       ).bind(limit).all<any>();
       rows = results || [];
     } catch { /* ignore */ }
@@ -4139,9 +4521,12 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
     const mx = String(r.mixdrop_url || "");
     const uf = String(r.ufoload_url || "");
     const vd = String(r.vidara_url || "");
+    const lu = String(r.lulustream_url || "");
+    const bs = String(r.byse_url || "");
     let stDead = false, mxDead = false, ufDead = false, vdDead = false;
+    let luDead = false, bsDead = false;
     let stMismatch = false, mxMismatch = false;
-    let stRef = "", mxRef = "", ufId = "", vdRef = "";
+    let stRef = "", mxRef = "", ufId = "", vdRef = "", luRef = "", bsRef = "";
 
     if (st.includes("streamtape") && login && stKey) {
       const ref = st.match(/\/(?:e|v|f|file)\/([A-Za-z0-9]+)/)?.[1] || "";
@@ -4184,6 +4569,7 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
       }
     }
 
+    let ufMismatch = false;
     if (uf && ufKey) {
       const fid = uf.match(/\/files\/([A-Za-z0-9]+)/)?.[1] || "";
       if (fid) {
@@ -4195,6 +4581,18 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
           });
           if (res.status === 404 || res.status === 410) ufDead = true;
         } catch { /* unknown → alive */ }
+        // UFO file ka ACTUAL name row id se match karta hai? (rename ke baad
+        // purani dirty-title row galat jagah atki reh jati hai —
+        // Debt Begins at 20 / Sprookjesboom duplication ka root fix.)
+        try {
+          const fi = await fetch(`https://ufoload.com/api/v1/files/${fid}`, {
+            headers: { Authorization: "Bearer " + ufKey, Accept: "application/json" },
+          });
+          const fj: any = await fi.json().catch(() => null);
+          const nm = String(fj?.file?.name || "");
+          const k = rowKeyOfName(nm);
+          if (k && k !== String(r.id)) ufMismatch = true;
+        } catch { /* ignore */ }
       }
     }
 
@@ -4216,21 +4614,68 @@ async function validateLinks(env: Env, limit: number): Promise<{ checked: number
       }
     }
 
+    if (lu) {
+      const code = lu.match(/(?:lplaygo\.com|lulustream\.com)\/e\/([A-Za-z0-9]+)/i)?.[1] || "";
+      if (code) {
+        luRef = code;
+        try {
+          const lk = await luluKey(env);
+          if (lk) {
+            const j = await fetchJson(`https://api.lulustream.com/api/file/info?key=${encodeURIComponent(lk)}&file_code=${encodeURIComponent(code)}`);
+            const msg = String(j.json?.msg || "");
+            const arr = j.json?.result;
+            if (j.ok && j.json) {
+              const row = Array.isArray(arr) ? arr[0] : arr;
+              if (j.json.success === false || /not\s*found|deleted|removed/i.test(msg)) luDead = true;
+              else if (row && String(row.status || "").toLowerCase() === "deleted") luDead = true;
+            }
+          }
+        } catch { /* unknown -> alive */ }
+      }
+    }
+
+    if (bs) {
+      const code = bs.match(/\/(?:e|f|v)\/([A-Za-z0-9]+)/i)?.[1] || "";
+      if (code) {
+        bsRef = code;
+        try {
+          const bk = await byseKey(env);
+          if (bk) {
+            const j = await fetchJson(`https://api.byse.sx/file/info?key=${encodeURIComponent(bk)}&file_code=${encodeURIComponent(code)}`);
+            const msg = String(j.json?.msg || "");
+            if (j.ok && j.json) {
+              if (/not\s*found|deleted|removed/i.test(msg)) bsDead = true;
+              else {
+                const res = j.json?.result;
+                const row = Array.isArray(res) ? res[0] : res;
+                if (row && (row.file_active === 0 || String(row.status || "").toLowerCase() === "deleted")) bsDead = true;
+              }
+            }
+          }
+        } catch { /* unknown -> alive */ }
+      }
+    }
+
     // Dead ref ko permanent blocklist me daalo — sync stale listing cache se bhi
     // deleted file dobara ingest na kare (Dhamaal 4 ghost row ka root fix).
     if (stDead && stRef) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:streamtape:" + stRef, "1"));
     if (mxDead && mxRef) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:mixdrop:" + mxRef, "1"));
     if (ufDead && ufId) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:ufoload:" + ufId, "1"));
     if (vdDead && vdRef) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:vidara:" + vdRef, "1"));
+    if (luDead && luRef) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:lulustream:" + luRef, "1"));
+    if (bsDead && bsRef) stmts.push(db.prepare("INSERT INTO sync_state (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind("deadref:byse:" + bsRef, "1"));
 
     if (stDead) { stmts.push(db.prepare("UPDATE media_items SET streamtape_url='' WHERE id=?").bind(r.id)); cleared++; }
     if (mxDead) { stmts.push(db.prepare("UPDATE media_items SET mixdrop_url='' WHERE id=?").bind(r.id)); cleared++; }
     if (ufDead) { stmts.push(db.prepare("UPDATE media_items SET ufoload_url='' WHERE id=?").bind(r.id)); cleared++; }
     if (vdDead) { stmts.push(db.prepare("UPDATE media_items SET vidara_url='' WHERE id=?").bind(r.id)); cleared++; }
+    if (luDead) { stmts.push(db.prepare("UPDATE media_items SET lulustream_url='' WHERE id=?").bind(r.id)); cleared++; }
+    if (bsDead) { stmts.push(db.prepare("UPDATE media_items SET byse_url='' WHERE id=?").bind(r.id)); cleared++; }
     // File alive hai par kisi doosre row ki hai (cross-link) → URL clear karo.
     // Sync us file ko uske sahi row me dubara assign kar dega.
     if (stMismatch) { stmts.push(db.prepare("UPDATE media_items SET streamtape_url='' WHERE id=?").bind(r.id)); cleared++; }
     if (mxMismatch) { stmts.push(db.prepare("UPDATE media_items SET mixdrop_url='' WHERE id=?").bind(r.id)); cleared++; }
+    if (ufMismatch) { stmts.push(db.prepare("UPDATE media_items SET ufoload_url='' WHERE id=?").bind(r.id)); cleared++; }
   }
 
   if (stmts.length) {
