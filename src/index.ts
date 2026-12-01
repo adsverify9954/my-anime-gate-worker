@@ -41,6 +41,8 @@ interface Env {
   EARNVIDS_API_KEY?: string;
   VIDARA_API_KEY?: string;
   LULUSTREAM_API_KEY?: string;
+  VIXEO_EMAIL?: string;
+  VIXEO_PASSWORD?: string;
   UPLOADS_JSON?: string;
   SYNC_KEY?: string;
   ADDON_ID?: string;
@@ -75,6 +77,7 @@ interface MediaRow {
   doodstream_url: string;
   vidara_url: string;
   lulustream_url: string;
+  vixeo_url: string;
   is_active: number;
 }
 
@@ -93,6 +96,7 @@ const HOST_HEADERS: Record<string, Record<string, string>> = {
   doodstream: { Referer: "https://doodstream.com/", Origin: "https://doodstream.com" },
   vidara: { Referer: "https://vidara.to/", Origin: "https://vidara.to" },
   lulustream: { Referer: "https://lulustream.com/", Origin: "https://lulustream.com" },
+  vixeo: { Referer: "https://vixeo.io/", Origin: "https://vixeo.io" },
 };
 
 const HOST_FIELD: Record<string, keyof MediaRow> = {
@@ -106,6 +110,7 @@ const HOST_FIELD: Record<string, keyof MediaRow> = {
   vidara: "vidara_url",
   lulustream: "lulustream_url",
   earnvids: "earnvids_url",
+  vixeo: "vixeo_url",
 };
 
 const HOST_LABEL: Record<string, string> = {
@@ -119,6 +124,7 @@ const HOST_LABEL: Record<string, string> = {
   vidara: "Vidara",
   lulustream: "LuluStream",
   earnvids: "EarnVids",
+  vixeo: "Vixeo",
 };
 
 // Hosts hidden from the stream output. Their video bytes live behind an
@@ -152,6 +158,7 @@ const DDL_MAIN = `
     doodstream_url TEXT NOT NULL DEFAULT '',
     vidara_url TEXT NOT NULL DEFAULT '',
     lulustream_url TEXT NOT NULL DEFAULT '',
+    vixeo_url TEXT NOT NULL DEFAULT '',
     is_title_only INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -198,6 +205,7 @@ const ALTER_COLUMNS: Array<[string, string]> = [
   ["media_items", "doodstream_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "vidara_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "lulustream_url TEXT NOT NULL DEFAULT ''"],
+  ["media_items", "vixeo_url TEXT NOT NULL DEFAULT ''"],
   ["media_items", "category TEXT NOT NULL DEFAULT ''"],
   ["watchlist", "media_type TEXT NOT NULL DEFAULT ''"],
   ["watchlist", "tmdb_id INTEGER NOT NULL DEFAULT 0"],
@@ -359,7 +367,7 @@ function kitsuMeta(a: any): any {
   };
 }
 
-const SCHEMA_V = "5"; // DDL badle to number badhao
+const SCHEMA_V = "6"; // DDL badle to number badhao (6 = vixeo_url)
 let schemaReady = false;
 let staleCheckAt = 0;
 let staleCached = true;
@@ -1251,9 +1259,209 @@ async function extractVixeo(inputUrl: string): Promise<string | null> {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Vixeo (vixeo.io) account API — file list + rename (dashboard Bearer token).
+// Naye uploads ke junk names ("[Animedubhindi.com] Solo Leveling S02E08 ...")
+// TMDB series par map karke saaf "tmdb_<id>_<Title>_SxxEyy" naam + catalog row.
+// ---------------------------------------------------------------------------
+
+const VIXEO_API = "https://vixeo.io/api";
+
+async function vixeoToken(env: Env): Promise<string | null> {
+  const email = env.VIXEO_EMAIL;
+  const password = env.VIXEO_PASSWORD;
+  if (!email || !password) return null;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM sync_state WHERE key='vixeo:token'").first<any>();
+    const raw = String(row?.value || "");
+    const [token, exp] = raw.split("|");
+    if (token && token.split(".").length === 3 && Number(exp) > Date.now() + 120_000) return token;
+  } catch {}
+  try {
+    const r = await fetch(`${VIXEO_API}/auth/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": UA_DEFAULT,
+        Origin: "https://vixeo.io",
+        Referer: "https://vixeo.io/login",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+    const j: any = await r.json().catch(() => null);
+    const token = String(j?.token || "");
+    if (!r.ok || !token) return null;
+    let exp = Date.now() + 5 * 24 * 60 * 60 * 1000;
+    try {
+      const b64 = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      const payload = JSON.parse(atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, "=")));
+      if (payload?.exp) exp = Number(payload.exp) * 1000 - 60_000;
+    } catch {}
+    try {
+      await env.DB.prepare("INSERT INTO sync_state (key,value) VALUES ('vixeo:token',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(`${token}|${exp}`).run();
+    } catch {}
+    return token;
+  } catch {
+    return null;
+  }
+}
+
+async function vixeoApi(env: Env, path: string, init?: { method?: string; body?: unknown }): Promise<any> {
+  const token = await vixeoToken(env);
+  if (!token) return null;
+  try {
+    const r = await fetch(`${VIXEO_API}${path}`, {
+      method: init?.method || "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "User-Agent": UA_DEFAULT,
+        Origin: "https://vixeo.io",
+        Referer: "https://vixeo.io/files",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: init?.body ? JSON.stringify(init.body) : undefined,
+    });
+    return await r.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
+async function vixeoListAll(env: Env): Promise<any[]> {
+  const out: any[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const j = await vixeoApi(env, `/files?page=${page}&per_page=100&filter=all&include_stats=0`);
+    const files = Array.isArray(j?.files) ? j.files : [];
+    out.push(...files);
+    if (files.length < 100) break;
+  }
+  return out;
+}
+
+/** Same naming convention as baaki hosts: tmdb_<id>_<Title>_SxxEyy.mp4 */
+function vixeoCleanName(tmdbId: number, title: string, season: number, episode: number): string {
+  const safe = String(title || "")
+    .replace(/[\\/:*?"<>|]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60);
+  return `tmdb_${tmdbId}_${safe}_S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}.mp4`;
+}
+
+/** Vixeo file name parser — junk release tags + optional existing tmdb_<id> prefix. */
+function parseVixeoName(fileName: string) {
+  const raw = String(fileName || "").replace(/\.[a-z0-9]{2,4}$/i, "");
+  const tid = Number(raw.match(/tmdb[_\s]?(\d+)/i)?.[1] || 0) || null;
+  const se = raw.match(/[Ss](\d{1,2})[\s._-]?[Ee](\d{1,3})/);
+  const title = raw
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\btmdb[_\s]?\d+\b/gi, " ")
+    .replace(/[Ss]\d{1,2}[\s._-]?[Ee]\d{1,3}/g, " ")
+    .replace(/\b(480p|720p|1080p|2160p|4k|HD|WEB-?DL|WEB-?Rip|WEB|BluRay|BDRip|BRRip|HDRip|CAM|TS|DVD|x26[45]|HEVC|H\.?26[45]|AVC|AAC(?:\s?2\s?0)?|Multi\s?Audio|Multi|ESubs?|Subbed|Dubbed|Dual|HDR10\+?|10bit|AnimeDubHindi|Anime\s?Dub\s?Hindi|HindiDub|PROPER|REPACK|AMZN|NF|ORG|HDTC|HDTV|JioHotstar|Hotstar|Vega?Movies?|VegaMoviez)\b/gi, " ")
+    .replace(/[._]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return {
+    tmdbId: tid,
+    season: se ? parseInt(se[1], 10) : null,
+    episode: se ? parseInt(se[2], 10) : null,
+    title: title || null,
+  };
+}
+
+async function syncVixeo(env: Env, apply: boolean) {
+  const results: any[] = [];
+  const files = await vixeoListAll(env);
+  if (!files.length) return { ok: false, error: "vixeo login/list failed", results };
+  for (const f of files) {
+    const id = String(f?.id || "");
+    const name = String(f?.name || "");
+    if (!id) continue;
+    const skip = (why: string) => results.push({ id, name, skip: why });
+    if (String(f?.status || "") !== "active") { skip("not active"); continue; }
+    const parsed = parseVixeoName(name);
+    if ((!parsed.title && !parsed.tmdbId) || parsed.season == null || parsed.episode == null) { skip("unparsed"); continue; }
+    // existing series row se tmdb id + canonical title/poster (TMDB metadata)
+    let row: any = null;
+    try {
+      if (parsed.tmdbId) {
+        row = await env.DB.prepare(
+          "SELECT tmdb_id, title, poster, backdrop, overview, rating, category FROM media_items WHERE tmdb_id=? AND type='series' ORDER BY season, episode LIMIT 1",
+        ).bind(parsed.tmdbId).first<any>();
+      }
+      if (!row && parsed.title) {
+        row = await env.DB.prepare(
+          "SELECT tmdb_id, title, poster, backdrop, overview, rating, category FROM media_items WHERE type='series' AND lower(title)=lower(?) LIMIT 1",
+        ).bind(parsed.title).first<any>();
+      }
+    } catch {}
+    let tmdbId = Number(parsed.tmdbId || row?.tmdb_id || 0);
+    if (!tmdbId && parsed.title) tmdbId = Number(await tmdbSearchTvId(env, parsed.title)) || 0;
+    if (!tmdbId) { skip("tmdb miss"); continue; }
+    let canonTitle = String(row?.title || parsed.title || "");
+    if (!canonTitle && env.TMDB_API_KEY) {
+      const d = await fetchJson(`https://api.themoviedb.org/3/tv/${tmdbId}?api_key=${env.TMDB_API_KEY}&language=en-US`);
+      canonTitle = String(d.json?.name || "");
+    }
+    if (!canonTitle) { skip("title miss"); continue; }
+    const mediaId = `${tmdbId}:series:${parsed.season}:${parsed.episode}`;
+    const pageUrl = `https://vixeo.io/e/${id}`;
+    const newName = vixeoCleanName(tmdbId, canonTitle, parsed.season, parsed.episode);
+    let renamed = false;
+    if (apply && name !== newName) {
+      try {
+        const j = await vixeoApi(env, "/files/rename", {
+          method: "POST",
+          body: { renames: [{ fileId: id, newTitle: newName }] },
+        });
+        renamed = !!j?.success;
+      } catch {}
+    }
+    if (apply) {
+      const stmts: any[] = [];
+      stmts.push(env.DB.prepare(
+        `INSERT INTO host_uploads (id, host, file_name, size, status, page_url, direct_url, last_checked, is_valid)
+         VALUES (?, 'vixeo', ?, ?, 1, ?, '', datetime('now'), 1)
+         ON CONFLICT(id) DO UPDATE SET host='vixeo', file_name=excluded.file_name, size=excluded.size,
+           status=1, page_url=excluded.page_url, last_checked=datetime('now'), is_valid=1`,
+      ).bind(id, newName, Math.round(Number(f?.size || 0) * 1024 * 1024), pageUrl));
+      stmts.push(env.DB.prepare(
+        `INSERT INTO media_items (id, tmdb_id, type, title, poster, backdrop, overview, rating, season, episode, category, vixeo_url, is_active)
+         VALUES (?, ?, 'series', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(id) DO UPDATE SET
+           vixeo_url=excluded.vixeo_url,
+           title=case when media_items.title='' then excluded.title else media_items.title end,
+           poster=case when media_items.poster='' then excluded.poster else media_items.poster end,
+           backdrop=case when media_items.backdrop='' then excluded.backdrop else media_items.backdrop end,
+           overview=case when media_items.overview='' then excluded.overview else media_items.overview end,
+           is_active=1, updated_at=datetime('now')`,
+      ).bind(
+        mediaId, tmdbId, canonTitle,
+        String(row?.poster || ""), String(row?.backdrop || ""), String(row?.overview || ""),
+        Number(row?.rating || 0), parsed.season, parsed.episode,
+        String(row?.category || "tv"), pageUrl,
+      ));
+      try {
+        await env.DB.batch(stmts);
+      } catch (e) {
+        skip("db: " + String(e).slice(0, 80));
+        continue;
+      }
+    }
+    results.push({ id, old: name, new: newName, tmdbId, mediaId, renamed, applied: apply });
+  }
+  try {
+    await env.DB.prepare("INSERT INTO sync_state (key,value) VALUES ('vixeo:last',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(new Date().toISOString()).run();
+  } catch {}
+  return { ok: true, count: results.length, results };
+}
+
 /**
- * Vidara (vidara.to) embed host: page wrapper MIRROR domain par player kholta hai
- * (jaise oisauh.com). Player POST /api/stream {filecode,device,codecs} karke
+ * Vidara (vidara.to) embed host: page wrapper MIRROR domain par player kholta hai * (jaise oisauh.com). Player POST /api/stream {filecode,device,codecs} karke
  * `streaming_url` (HLS master.m3u8) leta hai. Ads/Vast isi response me aate hain —
  * hum sirf direct HLS use karte hain (ads-free native playback).
  */
@@ -2178,10 +2386,10 @@ async function runSync(env: Env): Promise<number> {
     const rowCategory = meta.category;
     const baseVals = [id, meta.tmdbId, meta.type, meta.title, meta.poster, meta.backdrop, meta.overview, meta.rating,
       meta.type === "series" ? meta.season : null, meta.type === "series" ? meta.episode : null, rowCategory];
-  const allUrls = ["streamtape", "vidmoly", "mixdrop", "ufoload", "abyss", "byse", "earnvids", "doodstream", "vidara", "lulustream"].map((h) => (h === upload.host ? hostUrl : ""));
+  const allUrls = ["streamtape", "vidmoly", "mixdrop", "ufoload", "abyss", "byse", "earnvids", "doodstream", "vidara", "lulustream", "vixeo"].map((h) => (h === upload.host ? hostUrl : ""));
     stmts.push(db.prepare(
-      `INSERT INTO media_items (id, tmdb_id, type, title, poster, backdrop, overview, rating, season, episode, category, streamtape_url, vidmoly_url, mixdrop_url, ufoload_url, abyss_url, byse_url, earnvids_url, doodstream_url, vidara_url, lulustream_url, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `INSERT INTO media_items (id, tmdb_id, type, title, poster, backdrop, overview, rating, season, episode, category, streamtape_url, vidmoly_url, mixdrop_url, ufoload_url, abyss_url, byse_url, earnvids_url, doodstream_url, vidara_url, lulustream_url, vixeo_url, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
        ON CONFLICT(id) DO UPDATE SET
          title=excluded.title, poster=excluded.poster, backdrop=excluded.backdrop, overview=excluded.overview, rating=excluded.rating,
          season=COALESCE(excluded.season, media_items.season), episode=COALESCE(excluded.episode, media_items.episode),
@@ -2196,8 +2404,9 @@ async function runSync(env: Env): Promise<number> {
          doodstream_url=COALESCE(nullif(excluded.doodstream_url,''), media_items.doodstream_url),
          vidara_url=COALESCE(nullif(excluded.vidara_url,''), media_items.vidara_url),
          lulustream_url=COALESCE(nullif(excluded.lulustream_url,''), media_items.lulustream_url),
+         vixeo_url=COALESCE(nullif(excluded.vixeo_url,''), media_items.vixeo_url),
          is_active=1, updated_at=datetime('now')`,
-    ).bind(...baseVals, allUrls[0], allUrls[1], allUrls[2], allUrls[3], allUrls[4], allUrls[5], allUrls[6], allUrls[7], allUrls[8], allUrls[9]));
+    ).bind(...baseVals, allUrls[0], allUrls[1], allUrls[2], allUrls[3], allUrls[4], allUrls[5], allUrls[6], allUrls[7], allUrls[8], allUrls[9], allUrls[10]));
     ingested++;
     processedThisRun++;
     markIngested(upload.pageUrl, id, uploadRef);
@@ -2223,10 +2432,10 @@ async function runSync(env: Env): Promise<number> {
 
   // Phase 5: cleanup + state (batched)
   const cleanup: any[] = [];
-  cleanup.push(db.prepare("UPDATE media_items SET is_active=0, updated_at=datetime('now') WHERE streamtape_url='' AND vidmoly_url='' AND mixdrop_url='' AND ufoload_url='' AND abyss_url='' AND byse_url='' AND earnvids_url='' AND doodstream_url='' AND vidara_url='' AND lulustream_url='' AND is_title_only=0"));
+  cleanup.push(db.prepare("UPDATE media_items SET is_active=0, updated_at=datetime('now') WHERE streamtape_url='' AND vidmoly_url='' AND mixdrop_url='' AND ufoload_url='' AND abyss_url='' AND byse_url='' AND earnvids_url='' AND doodstream_url='' AND vidara_url='' AND lulustream_url='' AND vixeo_url='' AND is_title_only=0"));
   // REACTIVATION: deleted-then-reuploaded videos (Streamtape mistake ke baad Vidara par
   // daale gaye) — koi bhi live URL ho to row wapas active karo.
-  cleanup.push(db.prepare("UPDATE media_items SET is_active=1, updated_at=datetime('now') WHERE is_active=0 AND is_title_only=0 AND (streamtape_url<>'' OR vidmoly_url<>'' OR mixdrop_url<>'' OR ufoload_url<>'' OR abyss_url<>'' OR byse_url<>'' OR earnvids_url<>'' OR doodstream_url<>'' OR vidara_url<>'')"));
+  cleanup.push(db.prepare("UPDATE media_items SET is_active=1, updated_at=datetime('now') WHERE is_active=0 AND is_title_only=0 AND (streamtape_url<>'' OR vidmoly_url<>'' OR mixdrop_url<>'' OR ufoload_url<>'' OR abyss_url<>'' OR byse_url<>'' OR earnvids_url<>'' OR doodstream_url<>'' OR vidara_url<>'' OR vixeo_url<>'')"));
   cleanup.push(db.prepare("INSERT INTO sync_state (key,value) VALUES ('lastSyncAt',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(new Date().toISOString()));
   cleanup.push(db.prepare("INSERT INTO sync_state (key,value) VALUES ('lastSyncCount',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(String(ingested)));
   cleanup.push(db.prepare("INSERT INTO sync_state (key,value) VALUES ('lastSyncErrors',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(JSON.stringify(lastSyncErrors).slice(0, 4000)));
@@ -2406,6 +2615,11 @@ app.get("/api/stream/:id", async (c) => {
     let webview = false;
     if (host === "vidara") {
       const direct = await extractVidara(url).catch(() => null);
+      if (direct) playUrl = direct; else webview = true;
+    }
+    if (host === "vixeo") {
+      // streamsonic embed: base64 config → hex source → direct HLS (ads-free, native).
+      const direct = await extractVixeo(url).catch(() => null);
       if (direct) playUrl = direct; else webview = true;
     }
     if (host === "lulustream") webview = true;
@@ -2689,6 +2903,12 @@ app.get("/stream/:type/:id.json", async (c) => {
           // Ads-free: /api/stream se fresh HLS master.m3u8 → native player.
           // (6h cache \u2014 har request par external call stream ko 2-4s kar deta tha)
           const direct = await cachedLink(c.env, "vidara:" + url, 6 * 60 * 60 * 1000, () => extractVidara(url));
+          if (direct) { finalUrl = direct; useWebview = false; }
+          else { finalUrl = url; useWebview = true; }
+        }
+        if (host === "vixeo") {
+          // streamsonic embed → base64 config → direct HLS; native playback.
+          const direct = await cachedLink(c.env, "vixeo:" + url, 6 * 60 * 60 * 1000, () => extractVixeo(url));
           if (direct) { finalUrl = direct; useWebview = false; }
           else { finalUrl = url; useWebview = true; }
         }
@@ -3491,6 +3711,17 @@ export async function scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionC
         console.log(`[cron] done, ingested=${n}`);
       } catch (e) {
         console.error("[cron] failed:", e);
+      }
+      // Vixeo account sync (naye uploads + junk-name rename) — 60 min throttle.
+      try {
+        const last = await env.DB.prepare("SELECT value FROM sync_state WHERE key='vixeo:last'").first<any>();
+        const stale = !last?.value || Date.now() - Date.parse(String(last.value)) > 60 * 60 * 1000;
+        if (stale) {
+          const v = await syncVixeo(env, true);
+          console.log(`[cron] vixeo synced=${(v as any).count ?? 0}`);
+        }
+      } catch (e) {
+        console.error("[cron] vixeo failed:", e);
       }
     })(),
   );
@@ -4369,6 +4600,18 @@ app.get("/debug/vixeo", async (c) => {
   }
 });
 
+// Vixeo account sync + rename: /debug/vixesync?apply=1
+app.get("/debug/vixesync", async (c) => {
+  const apply = c.req.query("apply") === "1";
+  try {
+    await ensureSchema(c.env.DB);
+    const r = await syncVixeo(c.env, apply);
+    return c.json(r, 200, GATE_RESOLVE_CORS as any);
+  } catch (e: any) {
+    return c.json({ ok: false, error: String(e?.message ?? e).slice(0, 200) }, 500);
+  }
+});
+
 // Vidara direct-link test: /debug/vidara?url=<embed url>
 app.get("/debug/vidara", async (c) => {
   const target = gateParseExternalUrl(c.req.query("url") || "");
@@ -4713,6 +4956,16 @@ export default {
     // hota hai. Isolated try/catch: sync ko kabhi affect nahi karega.
     try {
       ctx.waitUntil(validateLinks(env, 3).catch(() => undefined));
+    } catch { /* ignore */ }
+    // Vixeo account sync (naye uploads + junk-name rename) — 60 min throttle.
+    try {
+      ctx.waitUntil((async () => {
+        const last = await env.DB.prepare("SELECT value FROM sync_state WHERE key='vixeo:last'").first<any>();
+        const stale = !last?.value || Date.now() - Date.parse(String(last.value)) > 60 * 60 * 1000;
+        if (!stale) return;
+        const v = await syncVixeo(env, true);
+        console.log(`[cron] vixeo synced=${(v as any).count ?? 0}`);
+      })().catch(() => undefined));
     } catch { /* ignore */ }
   },
 };
